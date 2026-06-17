@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=80", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zeno-local"
+version = "0.1.0"
+description = "Local companion daemon that exposes your installed humex to the zeno cloud UI (zeno's ?mode=local)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+authors = [{ name = "The Zeroth Law" }]
+keywords = ["zeno", "humex", "autonomous-vehicle", "scenario", "metrics"]
+
+# humex is a hard dependency: zeno-local imports the user's installed humex and
+# exposes it. Pin the floor to the release that ships the .hpkg pack/unpack API
+# (humex.converters.hpkg) this server relies on.
+dependencies = [
+    "humex>=0.2.2",
+    "click>=8",
+]
+
+[project.scripts]
+zeno-local = "zeno_local.cli:main"
+
+[project.urls]
+Homepage = "https://zerothlaw.io"
+
+[tool.setuptools.packages.find]
+where = ["src"]
