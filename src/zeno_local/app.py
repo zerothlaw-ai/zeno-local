@@ -18,6 +18,7 @@ Both are handled below.
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -148,6 +149,9 @@ def _make_handler(allow_origin: str) -> type:
                     },
                 )
                 return
+            if path == "/converters":
+                self._send_json(200, self._session().list_converters())
+                return
             self._send_json(404, {"success": False, "error": f"not found: {path}"})
 
         def do_POST(self) -> None:  # noqa: N802
@@ -184,6 +188,18 @@ def _make_handler(allow_origin: str) -> type:
                     session.evaluate_metrics(body.get("metric_yaml_content", "")),
                 )
                 return
+            if path == "/convert":
+                body = self._read_json()
+                self._send_json(
+                    200,
+                    session.convert(
+                        converter_name=body.get("converter") or "",
+                        input_bytes=base64.b64decode(body.get("input_base64") or ""),
+                        input_filename=body.get("filename") or "input",
+                        options=body.get("options") or {},
+                    ),
+                )
+                return
             if path == "/build-hpkg":
                 body = self._read_json()
                 data = session.build_hpkg(
@@ -213,8 +229,8 @@ def run_server(
     print(f"  listening on http://{host}:{port}", flush=True)
     print(f"  CORS origin: {origin_note}", flush=True)
     print(
-        "  endpoints: /health /parse-yaml /test-dag /import-package "
-        "/run-simulation /evaluate-metrics /build-hpkg",
+        "  endpoints: /health /converters /parse-yaml /test-dag /import-package "
+        "/run-simulation /evaluate-metrics /convert /build-hpkg",
         flush=True,
     )
     print("  point zeno at this server with ?mode=local", flush=True)

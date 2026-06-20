@@ -21,6 +21,16 @@ pip install zeno-local      # installs into the same env as your humex
 
 ## Run
 
+Quick start from a checkout (sets up a venv, installs zeno-local + humex, runs):
+
+```bash
+scripts/start.sh                 # http://127.0.0.1:8900
+PORT=9100 scripts/start.sh       # different port
+VENV=../zeno/.venv scripts/start.sh   # reuse an existing venv (and its converters)
+```
+
+Or run the installed CLI directly:
+
 ```bash
 zeno-local                                   # http://127.0.0.1:8900
 zeno-local --port 9100 --cors-origin https://zeno.dev.zerothlaw.io

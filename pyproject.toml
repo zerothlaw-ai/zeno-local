@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zeno-local"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local companion daemon that exposes your installed humex to the zeno cloud UI (zeno's ?mode=local)."
 readme = "README.md"
 requires-python = ">=3.10"

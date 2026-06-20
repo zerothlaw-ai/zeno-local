@@ -13,12 +13,17 @@ JSON-serializable dicts whose shapes match the worker's replies so the zeno
 
 from __future__ import annotations
 
+import base64
+import contextlib
+import io
 import json
+import logging
 import os
 import shutil
 import tempfile
 import time
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
 
 import yaml
 from google.protobuf.json_format import MessageToDict
@@ -31,6 +36,42 @@ from humex.proto import (
 )
 
 __all__ = ["Session"]
+
+
+@contextlib.contextmanager
+def _capture_into(sink: List[str]) -> Iterator[None]:
+    """Collect humex's output into ``sink`` while the block runs.
+
+    humex emits progress two ways: the stdlib :mod:`logging` (the converter
+    plugins, the enhance/lane_map/role pipeline) and plain ``print`` / rich
+    Console (the CLI helpers). We grab both — a logging handler appends records
+    live, and stdout/stderr are redirected and flushed in afterward — so the
+    zeno Logs panel shows exactly what ``humex convert`` would print."""
+
+    class _Handler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                sink.append(f"[{record.levelname.lower()}] {record.getMessage()}")
+            except Exception:  # noqa: BLE001 — logging must never raise
+                pass
+
+    handler = _Handler()
+    root = logging.getLogger()
+    prev_level = root.level
+    root.addHandler(handler)
+    if prev_level == logging.NOTSET or prev_level > logging.INFO:
+        root.setLevel(logging.INFO)
+
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            yield
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(prev_level)
+        for line in out.getvalue().splitlines():
+            if line.strip():
+                sink.append(line)
 
 
 def _decode(data: Optional[bytes], msg_cls) -> Optional[dict]:
@@ -205,38 +246,136 @@ class Session:
             return {"success": False, "error": str(exc)}
 
     def evaluate_metrics(self, metric_yaml_content: str) -> Dict[str, Any]:
-        """Evaluate a DAG against the stashed scenario+map."""
+        """Evaluate a DAG against the stashed scenario+map (with humex logs)."""
         from humex.api.metrics_api import ComputeDagMetricsAPI
 
+        logs: List[str] = []
         if not self._has_scenario() or not self._has_map():
             return {
                 "success": False,
                 "error": "scenario or map not loaded (import a package first)",
+                "logs": ["[error] no scenario/map loaded — import a package first"],
             }
         yaml_path = os.path.join(self._dir, "metric.yaml")
         with open(yaml_path, "w") as f:
             f.write(metric_yaml_content or "")
-        try:
-            result = ComputeDagMetricsAPI().compute(
-                dag_yaml_path=yaml_path,
-                scenario_file_path=self._scenario_path,
-                map_file_path=self._map_path,
-                save_metrics_result=False,
-            )
-            mr = result.get("metric_result") if isinstance(result, dict) else None
-            metric_dict = (
-                MessageToDict(mr, preserving_proto_field_name=True)
-                if mr is not None
-                else None
-            )
-            meta = result.get("evaluation_metadata", {}) if isinstance(result, dict) else {}
+        logs.append("[humex] evaluate-metrics: computing DAG against stashed scenario")
+        result: Any = None
+        error: Optional[str] = None
+        with _capture_into(logs):
+            try:
+                result = ComputeDagMetricsAPI().compute(
+                    dag_yaml_path=yaml_path,
+                    scenario_file_path=self._scenario_path,
+                    map_file_path=self._map_path,
+                    save_metrics_result=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                error = str(exc)
+                logs.append(f"[error] {type(exc).__name__}: {exc}")
+        if error is not None:
+            return {"success": False, "error": error, "logs": logs}
+        mr = result.get("metric_result") if isinstance(result, dict) else None
+        metric_dict = (
+            MessageToDict(mr, preserving_proto_field_name=True)
+            if mr is not None
+            else None
+        )
+        meta = result.get("evaluation_metadata", {}) if isinstance(result, dict) else {}
+        logs.append("[humex] evaluate-metrics: done")
+        return {
+            "success": True,
+            "metric_result_pb": metric_dict,
+            "evaluation_metadata": meta,
+            "logs": logs,
+        }
+
+    def convert(
+        self,
+        converter_name: str,
+        input_bytes: bytes,
+        input_filename: str,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run a named converter over uploaded raw bytes → ``.hpkg``.
+
+        Mirrors ``humex convert`` (registry lookup → ``converter.convert`` →
+        enhance/lane_map/role pipeline → ``package_as_hpkg``) but stays in a
+        per-call temp dir and returns the archive as base64 plus the humex log
+        lines, so the zeno UI can show output and stash the result."""
+        from humex.converters.registry import converters as _registry
+
+        cls = _registry().get(converter_name)
+        if cls is None:
+            installed = ", ".join(sorted(_registry())) or "(none)"
             return {
-                "success": True,
-                "metric_result_pb": metric_dict,
-                "evaluation_metadata": meta,
+                "success": False,
+                "error": f"converter '{converter_name}' not installed",
+                "logs": [
+                    f"[error] converter '{converter_name}' is not installed in this "
+                    f"humex (installed: {installed})"
+                ],
             }
-        except Exception as exc:  # noqa: BLE001
-            return {"success": False, "error": str(exc)}
+
+        from humex.convert import run_pipeline
+        from humex.converters.hpkg_packager import (
+            load_meta_for_manifest,
+            package_as_hpkg,
+        )
+
+        work = Path(tempfile.mkdtemp(prefix="zl-convert-", dir=self._dir))
+        in_name = os.path.basename(input_filename) or "input"
+        in_path = work / in_name
+        in_path.write_bytes(input_bytes)
+        out_dir = work / "out"
+
+        logs: List[str] = [f"[humex] convert {in_name} → {converter_name}"]
+        hpkg_bytes: Optional[bytes] = None
+        error: Optional[str] = None
+        with _capture_into(logs):
+            try:
+                result = cls(str(in_path)).convert(output_dir=str(out_dir), **(options or {}))
+                episode_dir = (
+                    Path(result.scenario_path).parent if result.scenario_path else None
+                )
+                if episode_dir is None:
+                    raise RuntimeError("converter produced no scenario")
+                # Stages 2-4 (enhance / lane_map / role) — best-effort, as in the CLI.
+                try:
+                    pipeline_result = run_pipeline(episode_dir, force=True)
+                    for line in pipeline_result.summary_lines():
+                        logs.append(f"[humex] {line}")
+                except Exception as exc:  # noqa: BLE001
+                    logs.append(f"[warning] enhance/lane_map/role pipeline failed: {exc}")
+                hpkg_path = work / f"{episode_dir.name}.hpkg"
+                package_as_hpkg(
+                    episode_dir,
+                    hpkg_path,
+                    name=episode_dir.name,
+                    source={"converter": converter_name, "input_file": in_name},
+                    scenario_metadata=load_meta_for_manifest(episode_dir),
+                )
+                hpkg_bytes = hpkg_path.read_bytes()
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+                logs.append(f"[error] {error}")
+
+        if hpkg_bytes is None:
+            return {"success": False, "error": error or "conversion failed", "logs": logs}
+
+        stem = in_name.rsplit(".", 1)[0] if "." in in_name else in_name
+        logs.append(f"[humex] packed {stem}.hpkg ({len(hpkg_bytes)} bytes)")
+        return {
+            "success": True,
+            "name": f"{stem}.hpkg",
+            # On-disk locations on the machine running zeno-local: the packed
+            # .hpkg and the converter's output folder. The zeno UI shows these
+            # in the Details panel. (Browser/cloud conversions have no path.)
+            "path": str(hpkg_path),
+            "folder": str(episode_dir),
+            "hpkg_base64": base64.b64encode(hpkg_bytes).decode("ascii"),
+            "logs": logs,
+        }
 
     def build_hpkg(
         self,
@@ -267,3 +406,41 @@ class Session:
             metric_yaml=metric_yaml,
             source="zeno",
         )
+
+    # -- discovery (stateless) --------------------------------------------
+    def list_converters(self) -> Dict[str, Any]:
+        """Enumerate the converter plugins installed in *this* humex env.
+
+        Mirrors ``humex plugins``: walks the ``humex.converters`` entry-point
+        registry and pairs each with its distribution + declared extensions, so
+        the zeno Compute UI can list the user's local converters (including any
+        custom ones they've pip-installed alongside their humex)."""
+        from importlib.metadata import distributions
+
+        from humex.converters.registry import ENTRY_POINT_GROUP, converters
+
+        pkg_index: Dict[str, tuple] = {}
+        for dist in distributions():
+            try:
+                eps = dist.entry_points
+            except Exception:  # noqa: BLE001
+                continue
+            for ep in eps:
+                if ep.group == ENTRY_POINT_GROUP:
+                    pkg_index[ep.name] = (dist.name or "?", dist.version or "?")
+
+        out: List[Dict[str, Any]] = []
+        for name, cls in converters().items():
+            pkg, ver = pkg_index.get(name, ("?", "?"))
+            doc = (cls.__doc__ or "").strip().splitlines()
+            out.append(
+                {
+                    "name": name,
+                    "class_name": f"{cls.__module__}.{cls.__qualname__}",
+                    "package": pkg,
+                    "version": ver,
+                    "extensions": list(getattr(cls, "EXTENSIONS", ()) or ()),
+                    "description": doc[0].strip() if doc else "",
+                }
+            )
+        return {"converters": out}
