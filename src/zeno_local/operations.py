@@ -296,6 +296,8 @@ class Session:
         input_bytes: bytes,
         input_filename: str,
         options: Optional[Dict[str, Any]] = None,
+        ego_id: Optional[int] = None,
+        frequency: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Run a named converter over uploaded raw bytes → ``.hpkg``.
 
@@ -332,9 +334,27 @@ class Session:
         logs: List[str] = [f"[humex] convert {in_name} → {converter_name}"]
         hpkg_bytes: Optional[bytes] = None
         error: Optional[str] = None
+
+        # Enhancement: ego_id is a converter-stage option — pass it only to
+        # converters whose convert() accepts it (e.g. Waymo), else note + skip.
+        conv_opts = dict(options or {})
+        if ego_id is not None:
+            import inspect
+
+            params = inspect.signature(cls.convert).parameters
+            if "ego_id" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                conv_opts["ego_id"] = int(ego_id)
+            else:
+                logs.append(
+                    f"[warning] converter '{converter_name}' has no ego_id option "
+                    f"— ignoring ego id {ego_id}"
+                )
+
         with _capture_into(logs):
             try:
-                result = cls(str(in_path)).convert(output_dir=str(out_dir), **(options or {}))
+                result = cls(str(in_path)).convert(output_dir=str(out_dir), **conv_opts)
                 episode_dir = (
                     Path(result.scenario_path).parent if result.scenario_path else None
                 )
@@ -347,6 +367,28 @@ class Session:
                         logs.append(f"[humex] {line}")
                 except Exception as exc:  # noqa: BLE001
                     logs.append(f"[warning] enhance/lane_map/role pipeline failed: {exc}")
+
+                # Enhancement: resample to the requested frequency (Hz). humex's
+                # ScenarioAPI does linear-interp resample + re-enhance; write the
+                # result back to scenario.pb so the packaged .hpkg uses it.
+                if frequency:
+                    try:
+                        from humex.api import ScenarioAPI
+
+                        scen_path = Path(result.scenario_path)
+                        api = ScenarioAPI()
+                        scen = api.load_from_proto_files(
+                            str(scen_path),
+                            str(episode_dir / "map.pb"),
+                            enhance=True,
+                            frequency=float(frequency),
+                        )
+                        scen_path.write_bytes(
+                            api.scenario_to_proto(scen).SerializeToString()
+                        )
+                        logs.append(f"[humex] resampled to {frequency} Hz")
+                    except Exception as exc:  # noqa: BLE001
+                        logs.append(f"[warning] resample to {frequency} Hz failed: {exc}")
                 hpkg_path = work / f"{episode_dir.name}.hpkg"
                 package_as_hpkg(
                     episode_dir,

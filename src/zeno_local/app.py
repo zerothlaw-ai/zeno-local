@@ -197,6 +197,8 @@ def _make_handler(allow_origin: str) -> type:
                         input_bytes=base64.b64decode(body.get("input_base64") or ""),
                         input_filename=body.get("filename") or "input",
                         options=body.get("options") or {},
+                        ego_id=body.get("ego_id"),
+                        frequency=body.get("frequency"),
                     ),
                 )
                 return
