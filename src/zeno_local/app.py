@@ -217,6 +217,7 @@ def _make_handler(allow_origin: str) -> type:
                         options=body.get("options") or {},
                         ego_id=body.get("ego_id"),
                         frequency=body.get("frequency"),
+                        lane_map=body.get("lane_map", True),
                     ),
                 )
                 return

@@ -29,8 +29,10 @@ import yaml
 from google.protobuf.json_format import MessageToDict
 
 from humex.proto import (
+    lane_map_pb2,
     map_pb2,
     metric_result_pb2,
+    role_pb2,
     scenario_pb2,
     signal_pb2,
 )
@@ -74,14 +76,19 @@ def _capture_into(sink: List[str]) -> Iterator[None]:
                 sink.append(line)
 
 
-def _decode(data: Optional[bytes], msg_cls) -> Optional[dict]:
+def _decode(data: Optional[bytes], msg_cls, int_enums: bool = False) -> Optional[dict]:
     """Raw protobuf bytes -> JSON dict (no field renaming; the TS transformers
-    own zeno-shape conversion). Returns ``None`` for absent pieces."""
+    own zeno-shape conversion). Returns ``None`` for absent pieces.
+
+    ``int_enums`` emits enum fields as integers (matching the TS enum types,
+    e.g. lane ``turn_type``) rather than their proto names."""
     if data is None:
         return None
     msg = msg_cls()
     msg.ParseFromString(data)
-    return MessageToDict(msg, preserving_proto_field_name=True)
+    return MessageToDict(
+        msg, preserving_proto_field_name=True, use_integers_for_enums=int_enums
+    )
 
 
 class Session:
@@ -197,6 +204,16 @@ class Session:
             except Exception as exc:  # noqa: BLE001 — non-fatal, log + continue
                 print(f"humex serve: get_segments failed: {exc}")
 
+        # Stage-2 sidecars (lane_map.pb / role.pb) aren't first-class fields on
+        # HpkgContents, but unpack_hpkg exposes every archive entry via .files.
+        # Pick by canonical arcname (converters write under scenario/) with a
+        # flat-root fallback; shapes already match the TS LaneMapData/RoleTableData.
+        def _pick(*names: str) -> Optional[bytes]:
+            for n in names:
+                if n in c.files:
+                    return c.files[n]
+            return None
+
         return {
             "manifest": c.manifest,
             "scenario_pb": _decode(c.scenario_pb, scenario_pb2.ScenarioData),
@@ -204,6 +221,14 @@ class Session:
             "signal_pb": _decode(c.signal_pb, signal_pb2.SignalData),
             "metric_result_pb": _decode(
                 c.metric_result_pb, metric_result_pb2.MetricResult
+            ),
+            "lane_map_pb": _decode(
+                _pick("scenario/lane_map.pb", "lane_map.pb"),
+                lane_map_pb2.LaneMapData,
+                int_enums=True,
+            ),
+            "role_pb": _decode(
+                _pick("scenario/role.pb", "role.pb"), role_pb2.RoleTable, int_enums=True
             ),
             "metric_config_yaml": c.metric_yaml,
             "config_json": c.config_json,
@@ -298,13 +323,18 @@ class Session:
         options: Optional[Dict[str, Any]] = None,
         ego_id: Optional[int] = None,
         frequency: Optional[float] = None,
+        lane_map: bool = True,
     ) -> Dict[str, Any]:
         """Run a named converter over uploaded raw bytes → ``.hpkg``.
 
         Mirrors ``humex convert`` (registry lookup → ``converter.convert`` →
         enhance/lane_map/role pipeline → ``package_as_hpkg``) but stays in a
         per-call temp dir and returns the archive as base64 plus the humex log
-        lines, so the zeno UI can show output and stash the result."""
+        lines, so the zeno UI can show output and stash the result.
+
+        ``lane_map`` (default True) runs the full enhance→lane_map→role
+        pipeline; when False only the enhance stage runs and the lane_map +
+        role sidecars are skipped."""
         from humex.converters.registry import converters as _registry
 
         cls = _registry().get(converter_name)
@@ -319,7 +349,7 @@ class Session:
                 ],
             }
 
-        from humex.convert import run_pipeline
+        from humex.convert import enhance_scenario, run_pipeline
         from humex.converters.hpkg_packager import (
             load_meta_for_manifest,
             package_as_hpkg,
@@ -360,13 +390,29 @@ class Session:
                 )
                 if episode_dir is None:
                     raise RuntimeError("converter produced no scenario")
-                # Stages 2-4 (enhance / lane_map / role) — best-effort, as in the CLI.
-                try:
-                    pipeline_result = run_pipeline(episode_dir, force=True)
-                    for line in pipeline_result.summary_lines():
-                        logs.append(f"[humex] {line}")
-                except Exception as exc:  # noqa: BLE001
-                    logs.append(f"[warning] enhance/lane_map/role pipeline failed: {exc}")
+                # Stages 2-4 (enhance / lane_map / role) — best-effort, as in
+                # the CLI. With lane_map off we run only the enhance stage
+                # (stage 2) and skip the lane_map + role sidecars.
+                if lane_map:
+                    try:
+                        pipeline_result = run_pipeline(episode_dir, force=True)
+                        for line in pipeline_result.summary_lines():
+                            logs.append(f"[humex] {line}")
+                    except Exception as exc:  # noqa: BLE001
+                        logs.append(f"[warning] enhance/lane_map/role pipeline failed: {exc}")
+                else:
+                    try:
+                        from humex.api import ScenarioAPI
+
+                        api = ScenarioAPI()
+                        scen = api.load_from_folder(str(episode_dir), enhance=False)
+                        enhance_scenario(scen)
+                        Path(result.scenario_path).write_bytes(
+                            api.scenario_to_proto(scen).SerializeToString()
+                        )
+                        logs.append("[humex] enhanced (lane_map + role skipped)")
+                    except Exception as exc:  # noqa: BLE001
+                        logs.append(f"[warning] enhance failed: {exc}")
 
                 # Enhancement: resample to the requested frequency (Hz). humex's
                 # ScenarioAPI does linear-interp resample + re-enhance; write the
