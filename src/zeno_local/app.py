@@ -27,7 +27,7 @@ from urllib.parse import urlparse
 
 import humex
 
-from .operations import Session
+from .operations import Session, discover_monitors, discover_operators
 
 __all__ = ["run_server", "DEFAULT_PORT", "DEFAULT_HOST"]
 
@@ -38,7 +38,13 @@ _SESSION_HEADER = "X-Humex-Session"
 _DEFAULT_SESSION = "_default"
 
 # humex APIs reachable through this server (capability handshake).
-_AVAILABLE_APIS = ["ComputeDagMetricsAPI", "RunSimulationAPI", "TestDagMetricsAPI"]
+_AVAILABLE_APIS = [
+    "ComputeDagMetricsAPI",
+    "RunSimulationAPI",
+    "TestDagMetricsAPI",
+    "MonitorDiscoveryAPI",
+    "OperatorDiscoveryAPI",
+]
 
 
 def _server_version() -> str:
@@ -152,6 +158,18 @@ def _make_handler(allow_origin: str) -> type:
             if path == "/converters":
                 self._send_json(200, self._session().list_converters())
                 return
+            if path == "/monitors/discovery":
+                try:
+                    self._send_json(200, discover_monitors())
+                except Exception as exc:  # noqa: BLE001 — never 500 silently
+                    self._send_json(500, {"error": str(exc), "monitors": []})
+                return
+            if path == "/operators/discovery":
+                try:
+                    self._send_json(200, discover_operators())
+                except Exception as exc:  # noqa: BLE001 — never 500 silently
+                    self._send_json(500, {"error": str(exc), "operators": []})
+                return
             self._send_json(404, {"success": False, "error": f"not found: {path}"})
 
         def do_POST(self) -> None:  # noqa: N802
@@ -231,8 +249,9 @@ def run_server(
     print(f"  listening on http://{host}:{port}", flush=True)
     print(f"  CORS origin: {origin_note}", flush=True)
     print(
-        "  endpoints: /health /converters /parse-yaml /test-dag /import-package "
-        "/run-simulation /evaluate-metrics /convert /build-hpkg",
+        "  endpoints: /health /converters /monitors/discovery /operators/discovery "
+        "/parse-yaml /test-dag /import-package /run-simulation /evaluate-metrics "
+        "/convert /build-hpkg",
         flush=True,
     )
     print("  point zeno at this server with ?mode=local", flush=True)

@@ -35,7 +35,7 @@ from humex.proto import (
     signal_pb2,
 )
 
-__all__ = ["Session"]
+__all__ = ["Session", "discover_monitors", "discover_operators"]
 
 
 @contextlib.contextmanager
@@ -486,3 +486,26 @@ class Session:
                 }
             )
         return {"converters": out}
+
+
+# -- discovery (stateless; introspects the *installed* humex) -----------------
+#
+# These wrap humex's own discovery APIs against the user's installed humex, so
+# any custom monitor/operator (registered via humex's entry-point plugin system)
+# shows up in zeno's metrics editor when it's pointed at this server (?mode=local).
+# Identical in shape to zeno's Flask /api/monitors|operators/discovery routes and
+# the Pyodide worker's `discover`, so the three runtimes stay interchangeable.
+
+
+def discover_monitors() -> Dict[str, Any]:
+    """Metadata for every monitor registered in the local humex."""
+    from humex.api.metrics_api import MonitorDiscoveryAPI
+
+    return MonitorDiscoveryAPI().get_monitors_info()
+
+
+def discover_operators() -> Dict[str, Any]:
+    """Metadata for every operator registered in the local humex."""
+    from humex.api.metrics_api import OperatorDiscoveryAPI
+
+    return OperatorDiscoveryAPI().get_operators_info()

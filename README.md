@@ -49,11 +49,16 @@ headers are handled). **Safari blocks it** — use Chrome/Firefox, or run zeno o
 
 ## Endpoints (Zeno Compute Protocol, v1)
 
-`GET /health` · `POST /parse-yaml` · `POST /test-dag` · `POST /import-package`
-(raw `.hpkg` bytes) · `POST /run-simulation` · `POST /evaluate-metrics` ·
-`POST /build-hpkg`. Per-tab state is keyed by the `X-Humex-Session` header.
+`GET /health` · `GET /converters` · `GET /monitors/discovery` ·
+`GET /operators/discovery` · `POST /parse-yaml` · `POST /test-dag` ·
+`POST /import-package` (raw `.hpkg` bytes) · `POST /run-simulation` ·
+`POST /evaluate-metrics` · `POST /convert` · `POST /build-hpkg`. Per-tab state
+is keyed by the `X-Humex-Session` header.
 
-> Roadmap: filesystem endpoints (`/fs/*`) and converter endpoints
-> (`/converters`, `/convert`) so the UI can browse local dataset directories,
-> run native converters, and write outputs back to disk — the capabilities the
-> in-browser runtime fundamentally can't provide.
+The discovery endpoints introspect *your installed* humex, so a custom monitor
+or operator you've registered (via humex's entry-point plugin system) appears in
+zeno's metrics editor when it's pointed here with `?mode=local`.
+
+> Roadmap: filesystem endpoints (`/fs/*`) so the UI can browse local dataset
+> directories and write outputs back to disk — capabilities the in-browser
+> runtime fundamentally can't provide.
